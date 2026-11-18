@@ -72,11 +72,7 @@ pub struct Figure {
 
 impl Figure {
     pub fn new(id: u64, model: Arc<Model>) -> Self {
-        let pose = if model.humanoid.is_valid() && model.humanoid.tpose_local.len() == model.skeleton.len() {
-            Pose::rest(&model.skeleton)
-        } else {
-            Pose::rest(&model.skeleton)
-        };
+        let pose = Pose::rest(&model.skeleton);
         let morph_names = model.morph_names();
         Self {
             id,
@@ -174,6 +170,26 @@ impl Light {
             spot_angle: 35f32.to_radians(),
             enabled: true,
         }
+    }
+
+    fn sun(name: &str, az: f32, el: f32, intensity: f32, color: [f32; 3]) -> Self {
+        Self { name: name.into(), azimuth: az.to_radians(), elevation: el.to_radians(), intensity, color: Vec3::from_array(color), ..Self::key() }
+    }
+
+    /// Classic lighting setups for drawing reference: (name, lights, ambient, rim). Azimuth 0 =
+    /// in front of the figure, +90 = its left; the first light casts the shadows.
+    pub fn setups() -> Vec<(&'static str, Vec<Light>, f32, f32)> {
+        let w = [1.0, 0.97, 0.92];
+        let c = [0.85, 0.9, 1.0];
+        vec![
+            ("Studio (3-point)", vec![Self::sun("Key", 40.0, 40.0, 2.6, w), Self::sun("Fill", -50.0, 15.0, 0.8, c), Self::sun("Rim", 160.0, 35.0, 1.8, w)], 0.3, 0.25),
+            ("Rembrandt", vec![Self::sun("Key", 50.0, 45.0, 3.0, w), Self::sun("Fill", -60.0, 10.0, 0.3, c)], 0.15, 0.1),
+            ("Split (side)", vec![Self::sun("Key", 90.0, 10.0, 3.2, w)], 0.1, 0.0),
+            ("Rim / backlight", vec![Self::sun("Back", 170.0, 25.0, 3.0, w), Self::sun("Front fill", 0.0, 10.0, 0.35, c)], 0.15, 0.6),
+            ("Top light", vec![Self::sun("Top", 10.0, 85.0, 3.0, w)], 0.12, 0.1),
+            ("Under light (horror)", vec![Self::sun("Under", 0.0, -40.0, 2.6, [1.0, 0.9, 0.8])], 0.1, 0.0),
+            ("Flat / soft", vec![Self::sun("Front", 0.0, 30.0, 1.4, w), Self::sun("Back", 180.0, 30.0, 0.8, w)], 0.7, 0.0),
+        ]
     }
 
     /// Direction light travels *towards* (world space).

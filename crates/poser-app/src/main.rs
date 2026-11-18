@@ -9,6 +9,7 @@ mod input;
 mod panels;
 mod parts;
 mod photo;
+mod pose_library;
 mod presets;
 mod scenefile;
 mod theme;
@@ -64,6 +65,8 @@ fn main() -> eframe::Result {
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title("3D Model Poser")
+            // Wayland/X11 window class: matches ModelPoser.desktop so the launcher icon is used.
+            .with_app_id("ModelPoser")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([800.0, 500.0])
             .with_drag_and_drop(true)

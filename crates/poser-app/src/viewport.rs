@@ -609,6 +609,30 @@ impl PoserApp {
             (H::LeftFoot, Vec3::new(-0.45, 0.15, 0.0)),
             (H::LeftFoot, Vec3::new(0.0, -0.3, 0.2)),
         ];
+        // Debug: POSER_DRAGS="lh:x,y,z;rh:x,y,z" replaces the list (lh/rh/lf/rf/le/re = hands,
+        // feet, elbows).
+        let custom: Vec<(H, Vec3)> = std::env::var("POSER_DRAGS")
+            .ok()
+            .map(|s| {
+                s.split(';')
+                    .filter_map(|one| {
+                        let (b, v) = one.split_once(':')?;
+                        let h = match b {
+                            "lh" => H::LeftHand,
+                            "rh" => H::RightHand,
+                            "lf" => H::LeftFoot,
+                            "rf" => H::RightFoot,
+                            "le" => H::LeftLowerArm,
+                            "re" => H::RightLowerArm,
+                            _ => return None,
+                        };
+                        let c: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        (c.len() == 3).then(|| (h, Vec3::new(c[0], c[1], c[2])))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tests: &[(H, Vec3)] = if custom.is_empty() { tests } else { &custom };
         // Ring rotation check: each axis step must rotate the bone about that axis only.
         for hb in [H::LeftHand, H::LeftUpperArm, H::LeftLowerArm, H::LeftFoot, H::LeftUpperLeg, H::Chest, H::Neck] {
             let Some(b) = self.scene.figures[f].model.humanoid.get(hb) else { continue };
@@ -677,6 +701,29 @@ impl PoserApp {
             let pen = Self::collision_root(&kind).map(|r| self.raw_penetration(f, r)).unwrap_or((0.0, 0));
             let reached = (self.scene.figures[f].evaluate().world[effector].w_axis.truncate() - (start_target + *off)).length();
             println!("drag {hb:?} {off:?}: penetration {:.3} ({} contacts), miss {reached:.3}, {ms:.1} ms/frame", pen.0, pen.1);
+            if std::env::var_os("POSER_ARMDBG").is_some() {
+                // Shoulder chain angles: collarbone, blade helper, upper arm swing / twist (normalised).
+                let fig = &self.scene.figures[f];
+                let (sk, hm) = (&fig.model.skeleton, &fig.model.humanoid);
+                for (sh, ua, side) in [(H::LeftShoulder, H::LeftUpperArm, 1.0f32), (H::RightShoulder, H::RightUpperArm, -1.0)] {
+                    let (Some(sb), Some(ub)) = (hm.get(sh), hm.get(ua)) else { continue };
+                    let n = |b: usize| hm.to_normalized(sk, b, fig.pose.locals[b].rotation);
+                    let blade = sk.bones[ub].parent.filter(|p| *p != sb);
+                    let q = n(ub);
+                    let ax = Vec3::X * side;
+                    let v = Vec3::new(q.x, q.y, q.z);
+                    let twist = 2.0 * v.dot(ax).atan2(q.w);
+                    let dir = q * ax;
+                    println!(
+                        "  {sh:?}: clav {:.0} blade {:.0} | upper arm swing {:.0} twist {:.0} dir {:.2?}",
+                        n(sb).angle_between(Quat::IDENTITY).to_degrees(),
+                        blade.map(|b| fig.pose.locals[b].rotation.angle_between(sk.bones[b].rest.rotation).to_degrees()).unwrap_or(0.0),
+                        ax.angle_between(dir).to_degrees(),
+                        twist.to_degrees(),
+                        dir
+                    );
+                }
+            }
             out.push(p);
         }
         self.scene.figures[f].pose.locals = base;
@@ -1050,14 +1097,24 @@ impl PoserApp {
                 self.clamp_bone(f, *root);
                 self.clamp_bone(f, *mid);
                 self.clamp_bone(f, *end);
-                if is_arm && guided {
+                if is_arm && self.opts.shoulder_link {
                     // The shoulder follows the arm; then re-aim from the moved shoulder so the hand
                     // still lands on the target.
                     self.shoulder_rhythm(f);
-                    if anatomical && self.guided_two_bone(f, *root, *mid, *end, target, *hint) {
-                        self.clamp_bone(f, *root);
-                        self.clamp_bone(f, *mid);
-                        self.shoulder_rhythm(f);
+                    if anatomical {
+                        if self.guided_two_bone(f, *root, *mid, *end, target, *hint) {
+                            self.clamp_bone(f, *root);
+                            self.clamp_bone(f, *mid);
+                            self.shoulder_rhythm(f);
+                        }
+                    } else {
+                        let fig = &mut self.scene.figures[f];
+                        ik::two_bone_ik(sk, shapes.as_deref(), &mut fig.pose.locals, *root, *mid, *end, target, *hint);
+                        if !(guided && !pinned) {
+                            let w3 = sk.evaluate(&fig.pose.locals, shapes.as_deref()).world;
+                            let pr = sk.bones[*end].parent.map(|p| mat_rotation(&w3[p])).unwrap_or(Quat::IDENTITY);
+                            fig.pose.locals[*end].rotation = (pr.inverse() * keep).normalize();
+                        }
                     }
                 }
             }

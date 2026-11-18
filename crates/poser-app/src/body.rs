@@ -362,6 +362,8 @@ impl PoserApp {
                     self.clamp_bone(f, b);
                 }
             }
+        }
+        if self.scene.figures[f].model.humanoid.is_valid() {
             self.shoulder_rhythm(f);
         }
         let Some(support) = support else { return };

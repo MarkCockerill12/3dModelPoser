@@ -25,3 +25,10 @@ egui.workspace = true
 egui-wgpu.workspace = true
 image.workspace = true
 rfd.workspace = true
+
+# Linux needs a windowing backend (the workspace disables eframe's defaults).
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["wayland", "x11"] }
+
+[build-dependencies]
+winresource = "0.1"

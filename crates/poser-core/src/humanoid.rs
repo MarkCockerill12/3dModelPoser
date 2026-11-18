@@ -424,7 +424,12 @@ impl HumanoidMap {
             if cur == Vec3::ZERO {
                 continue;
             }
-            // Only straighten spine and limbs if they are reasonably off.
+            // The spine, neck and head keep their natural curve (S-shaped spine, neck leaning
+            // forward): forcing every segment vertical arches the back and tips the chin up in
+            // every pose. Only a badly bent rest posture (e.g. a posed scan) is straightened.
+            if matches!(h, H::Spine | H::Chest | H::UpperChest | H::Neck | H::Head) && cur.angle_between(dir) < 30f32.to_radians() {
+                continue;
+            }
             let delta = Quat::from_rotation_arc(cur, dir);
             let parent_rot = match skel.bones[i].parent {
                 Some(p) => crate::skeleton::mat_rotation(&w[p]),

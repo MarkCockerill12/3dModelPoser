@@ -44,26 +44,9 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Simple generated window icon (mannequin silhouette on blue).
 pub fn app_icon() -> egui::IconData {
-    let n = 64usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let fx = x as f32 / n as f32 - 0.5;
-            let fy = y as f32 / n as f32 - 0.5;
-            let i = (y * n + x) * 4;
-            let r = (fx * fx + fy * fy).sqrt();
-            let mut c = if r < 0.48 { [71, 114, 179, 255] } else { [0, 0, 0, 0] };
-            // head
-            let head = ((fx) * (fx) + (fy + 0.26) * (fy + 0.26)).sqrt() < 0.08;
-            // body
-            let body = fx.abs() < 0.06 && fy > -0.17 && fy < 0.1;
-            let arms = fy > -0.14 && fy < -0.09 && fx.abs() < 0.24;
-            let legs = fy >= 0.1 && fy < 0.36 && (fx.abs() - 0.05 - (fy - 0.1) * 0.25).abs() < 0.035;
-            if head || body || arms || legs {
-                c = [240, 236, 228, 255];
-            }
-            rgba[i..i + 4].copy_from_slice(&c);
-        }
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.to_rgba8());
+    match img {
+        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
+        Err(_) => egui::IconData::default(),
     }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
 }

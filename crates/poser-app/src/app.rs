@@ -148,6 +148,8 @@ pub struct Options {
     pub collisions: bool,
     /// Guided: nothing goes through the floor (world y = 0).
     pub floor: bool,
+    /// Collarbone and shoulder blade follow the arm (any mode), like Design Doll's Shoulder Link.
+    pub shoulder_link: bool,
 }
 
 /// Interactive auto-rig session (marker placement).
@@ -320,6 +322,7 @@ impl PoserApp {
                 keep_feet_planted: true,
                 collisions: true,
                 floor: true,
+                shoulder_link: true,
                 symmetry: false,
                 zoom_to_mouse: true,
                 orbit_selection: false,
@@ -396,6 +399,14 @@ impl PoserApp {
         if let Ok(g) = std::env::var("POSER_GIZMO") {
             app.gizmo = match g.as_str() { "move" => GizmoMode::Move, "scale" => GizmoMode::Scale, _ => GizmoMode::Rotate };
             app.sel.bone = app.scene.figures[idx].model.humanoid.get(poser_core::humanoid::HumanBone::LeftLowerArm);
+        }
+        // Debug: POSER_NOMUSH=1 turns off delta-mush relaxation.
+        // Debug: POSER_NOCAP=1 turns off the shoulder-cap skin helper.
+        if std::env::var_os("POSER_NOCAP").is_some() {
+            poser_core::skinning::SHOULDER_CAP.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if std::env::var_os("POSER_NOMUSH").is_some() {
+            poser_core::skinning::DELTA_MUSH.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         if std::env::var_os("POSER_LBS").is_some() {
             poser_core::skinning::DUAL_QUATERNION.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -863,7 +874,7 @@ impl PoserApp {
     /// Natural shoulder rhythm: raising an arm lifts the collarbone a little (Guided mode), keeping
     /// the arm pointing where it was. Stops raised arms looking dislocated.
     pub fn shoulder_rhythm(&mut self, idx: usize) {
-        if !self.guided() {
+        if !self.opts.shoulder_link {
             return;
         }
         let fig = &mut self.scene.figures[idx];
@@ -884,22 +895,23 @@ impl PoserApp {
             let n = |b: usize| (mat_rotation(&w[b]) * hm.tpose_world[b].inverse()).normalize();
             let dir = n(ub) * Vec3::new(side, 0.0, 0.0);
             let local = n(cb).inverse() * dir;
-            // Scapulohumeral rhythm: the shoulder girdle takes roughly a third of the arm's
-            // elevation and follows it forwards (protraction) or back (retraction), so the
-            // deltoid and chest skin aren't stretched round a fixed shoulder.
-            let elev = local.y.clamp(-1.0, 1.0).asin();
-            let horiz = (local.x * local.x + local.z * local.z).sqrt();
-            let fwd = local.z.atan2(local.x * side);
-            let raise = ((elev + 0.2) * 0.32).clamp(0.0, 0.55);
-            let protract = (fwd * 0.22 * horiz).clamp(-0.3, 0.45);
+            // Scapulohumeral rhythm: once the arm is ~60 deg up from hanging, the shoulder girdle
+            // takes about a third of the further elevation (Design Doll lets its collarbone swing
+            // ~55 deg), and follows the arm forwards (protraction) or back (retraction), so the
+            // deltoid and chest skin never have to bend round a fixed shoulder.
+            // Elevation from hanging (0) to straight up (pi); continuous when the arm crosses
+            // over the head.
+            let e = (-local.y).clamp(-1.0, 1.0).acos();
+            let raise = ((e - 1.05) * 0.45).clamp(0.0, 0.95);
+            let protract = (local.z * 0.35).clamp(-0.2, 0.35);
             let total = Quat::from_rotation_z(raise * side) * Quat::from_rotation_y(-protract * side);
             // Shoulder-blade helper between collarbone and upper arm (MakeHuman `shoulder01`).
             let blade = sk.bones[ub].parent.filter(|p| *p != sb && hm.human_of(*p).is_none() && sk.bones[*p].parent == Some(sb));
             let keep = mat_rotation(&w[ub]);
             match blade {
                 Some(bb) => {
-                    fig.pose.locals[sb].rotation = hm.to_local(sk, sb, Quat::IDENTITY.slerp(total, 0.6));
-                    fig.pose.locals[bb].rotation = hm.to_local(sk, bb, Quat::IDENTITY.slerp(total, 0.4));
+                    fig.pose.locals[sb].rotation = hm.to_local(sk, sb, Quat::IDENTITY.slerp(total, 0.45));
+                    fig.pose.locals[bb].rotation = hm.to_local(sk, bb, Quat::IDENTITY.slerp(total, 0.55));
                 }
                 None => fig.pose.locals[sb].rotation = hm.to_local(sk, sb, total),
             }
@@ -1279,8 +1291,19 @@ impl PoserApp {
         self.scene.render.show_joints = false;
         self.sel = Selection::default();
         let drag_test = std::env::var_os("POSER_DRAGTEST").is_some();
-        let mut poses = if drag_test { self.drag_test_poses(idx) } else { self.body_presets.clone() };
-        for h in if has_fingers && !drag_test { self.hand_presets.clone() } else { vec![] } {
+        // Debug: POSER_STRESS=1 renders extreme shoulder poses; POSER_FREE=1 skips Guided settling.
+        let stress = std::env::var_os("POSER_STRESS").is_some();
+        if std::env::var_os("POSER_FREE").is_some() {
+            self.opts.mode = PoseMode::Free;
+        }
+        let mut poses = if drag_test {
+            self.drag_test_poses(idx)
+        } else if stress {
+            crate::presets::stress_poses()
+        } else {
+            self.body_presets.clone()
+        };
+        for h in if has_fingers && !drag_test && !stress { self.hand_presets.clone() } else { vec![] } {
             // Hands shown on a figure holding both hands up in front of the face.
             let mut p = self.body_presets.iter().find(|p| p.name == "T-pose").cloned().unwrap_or_default();
             p.name = format!("hand {}", h.name);
@@ -1322,13 +1345,16 @@ impl PoserApp {
                 self.cam.set_yaw_pitch(yaw.to_radians(), -10f32.to_radians());
                 self.cam.frame(c, r * if big { 0.62 } else { 0.85 });
                 // Debug: POSER_FOCUS=yaw_degrees frames the left shoulder/arm close up.
-                if let Some(yaw) = std::env::var("POSER_FOCUS").ok().and_then(|v| v.parse::<f32>().ok()).filter(|_| drag_test) {
+                if let Some(yaw) = std::env::var("POSER_FOCUS").ok().and_then(|v| v.parse::<f32>().ok()).filter(|_| drag_test || stress) {
                     let fig = &self.scene.figures[idx];
                     let cc = &self.cache.figs[&fig.id];
-                    if let Some(b) = fig.model.humanoid.get(poser_core::humanoid::HumanBone::LeftUpperArm) {
+                    let fb = if stress { poser_core::humanoid::HumanBone::RightUpperArm } else { poser_core::humanoid::HumanBone::LeftUpperArm };
+                    if let Some(b) = fig.model.humanoid.get(fb) {
                         let p = cc.world.transform_point3(cc.pose.world[b].w_axis.truncate());
-                        self.cam.set_yaw_pitch(yaw.to_radians(), -10f32.to_radians());
-                        self.cam.frame(p + Vec3::new(-0.05, -0.1, 0.0), 0.32);
+                        let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+                        self.cam.set_yaw_pitch(yaw.to_radians(), env("POSER_PITCH", -10.0).to_radians());
+                        let off = if stress { Vec3::new(0.06, -0.02, 0.0) } else { Vec3::new(-0.05, -0.1, 0.0) };
+                        self.cam.frame(p + off, env("POSER_FOCUSR", 0.32));
                     }
                 }
             }

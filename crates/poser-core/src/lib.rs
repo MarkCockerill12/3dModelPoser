@@ -14,6 +14,8 @@ pub mod props;
 pub mod scene;
 pub mod skeleton;
 pub mod skinning;
+pub mod cor;
+pub mod mush;
 pub mod transform;
 
 pub use glam;

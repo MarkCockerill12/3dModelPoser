@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Dual-quaternion skinning (volume preserving) on/off.
 pub static DUAL_QUATERNION: AtomicBool = AtomicBool::new(true);
+/// Delta-mush relaxation of skinned meshes (removes folds at strongly bent joints) on/off.
+pub static DELTA_MUSH: AtomicBool = AtomicBool::new(true);
 
 /// Rigid joint as a dual quaternion (real, dual). None when the matrix has scale.
 fn to_dq(m: &Mat4) -> Option<(Quat, Quat)> {
@@ -44,6 +46,12 @@ pub fn apply_morphs(mesh: &Mesh, weights: &[f32], pos: &mut [Vec3], nrm: &mut [V
 
 /// Skin `mesh` with `skin` matrices (or a rigid matrix) into `out`.
 pub fn deform(mesh: &Mesh, morph_weights: &[f32], skin: &[Mat4], rigid: Mat4, out: &mut DeformedMesh) {
+    deform_cor(mesh, morph_weights, skin, rigid, &[], out);
+}
+
+/// [`deform`] with optional per-vertex centres of rotation (see [`crate::cor`]); vertices with a
+/// centre are rotated about it with the blended joint rotation (no dual-quaternion bulge).
+pub fn deform_cor(mesh: &Mesh, morph_weights: &[f32], skin: &[Mat4], rigid: Mat4, cor: &[Vec3], out: &mut DeformedMesh) {
     let n = mesh.positions.len();
     out.positions.clear();
     out.positions.extend_from_slice(&mesh.positions);
@@ -58,6 +66,8 @@ pub fn deform(mesh: &Mesh, morph_weights: &[f32], skin: &[Mat4], rigid: Mat4, ou
     if mesh.is_skinned() && !skin.is_empty() {
         let nmats: Vec<Mat3> = skin.iter().map(|m| Mat3::from_mat4(*m).inverse().transpose()).collect();
         let dqs: Vec<Option<(Quat, Quat)>> = if DUAL_QUATERNION.load(Ordering::Relaxed) && !mesh.linear_blend { skin.iter().map(to_dq).collect() } else { vec![None; skin.len()] };
+        let cor = if cor.len() == n && DUAL_QUATERNION.load(Ordering::Relaxed) && !mesh.linear_blend { cor } else { &[] };
+        let rest = &mesh.positions;
         let joints = &mesh.joints;
         let weights = &mesh.weights;
         let nj = skin.len();
@@ -92,6 +102,23 @@ pub fn deform(mesh: &Mesh, morph_weights: &[f32], skin: &[Mat4], rigid: Mat4, ou
                         dual += Vec4::from(d) * s;
                     }
                     let len = real.length();
+                    // Centre of rotation: rotate about it, move it by linear blending.
+                    if let Some(c) = cor.get(i).copied().filter(|c| c.is_finite()) {
+                        if len > 1e-8 {
+                            // Follow morphs with the centre (it was found on the unmorphed mesh).
+                            let c = c + (*p - rest[i]);
+                            let r = Quat::from_vec4(real / len);
+                            let mut cc = Vec3::ZERO;
+                            for k in 0..4 {
+                                if w[k] > 0.0 {
+                                    cc += skin[j[k] as usize].transform_point3(c) * w[k];
+                                }
+                            }
+                            *p = r * (*p - c) + cc;
+                            *nr = (r * *nr).normalize_or(Vec3::Y);
+                            return;
+                        }
+                    }
                     if len > 1e-8 {
                         let r = Quat::from_vec4(real / len);
                         let d = Quat::from_vec4(dual / len);
@@ -179,9 +206,73 @@ pub fn apply_twist_split(skel: &crate::skeleton::Skeleton, pairs: &[(usize, usiz
     out
 }
 
+/// Share of the upper arm's swing that the shoulder-blade helper's skin follows.
+pub const SHOULDER_CAP_SHARE: f32 = 0.5;
+/// Shoulder cap on/off (debug A/B).
+pub static SHOULDER_CAP: AtomicBool = AtomicBool::new(true);
+
+/// Shoulder cap: skin held by the shoulder-blade helper between collarbone and upper arm (e.g.
+/// MakeHuman `shoulder01`, the top of the shoulder) follows part of the upper arm's swing,
+/// turning about the shoulder joint. The skin round the joint then never has to blend across
+/// the arm's full angle (the cause of the ballooned / collapsed shoulder with arms overhead).
+/// Design Doll gets the same effect from a collarbone bone that owns the shoulder cap. Only
+/// skinning matrices change; bones stay where the pose puts them.
+pub fn shoulder_cap(skel: &crate::skeleton::Skeleton, hm: &crate::humanoid::HumanoidMap, world: &[Mat4], skin: &mut [Mat4]) {
+    use crate::humanoid::HumanBone as H;
+    if !hm.is_valid() || world.len() != skel.len() || skin.len() != skel.len() || !SHOULDER_CAP.load(Ordering::Relaxed) {
+        return;
+    }
+    for (sh, ua) in [(H::LeftShoulder, H::LeftUpperArm), (H::RightShoulder, H::RightUpperArm)] {
+        let (Some(sb), Some(ub)) = (hm.get(sh), hm.get(ua)) else { continue };
+        let Some(bb) = skel.bones[ub].parent.filter(|p| *p != sb && hm.human_of(*p).is_none()) else { continue };
+        let rot = |m: &Mat4| Quat::from_mat3(&Mat3::from_mat4(*m).mul_scalar(1.0)).normalize();
+        let (rb, ru) = (rot(&world[bb]), rot(&world[ub]));
+        let axis = skel.bones[ub].axis;
+        // Arm direction if it had simply followed the blade, and where it actually points.
+        let u0 = (rb * skel.bones[ub].rest.rotation) * axis;
+        let u1 = ru * axis;
+        if u0.length_squared() < 1e-8 || u1.length_squared() < 1e-8 {
+            continue;
+        }
+        let swing = Quat::from_rotation_arc(u0.normalize(), u1.normalize());
+        let h = Quat::IDENTITY.slerp(swing, SHOULDER_CAP_SHARE);
+        let j = world[ub].w_axis.truncate();
+        let m = Mat4::from_translation(j) * Mat4::from_quat(h) * Mat4::from_translation(-j);
+        skin[bb] = m * skin[bb];
+    }
+}
+
 #[cfg(test)]
 mod twist_tests {
     use super::*;
+
+    #[test]
+    fn shoulder_cap_only_moves_blade_skin_about_the_joint() {
+        use crate::humanoid::HumanBone as H;
+        let m = crate::makehuman::build(&crate::makehuman::HumanParams::default());
+        let (sk, hm) = (&m.skeleton, &m.humanoid);
+        let mut locals = sk.rest_locals();
+        let rest = sk.evaluate(&locals, None);
+        let mut skin = rest.skin.clone();
+        shoulder_cap(sk, hm, &rest.world, &mut skin);
+        assert!(skin.iter().zip(&rest.skin).all(|(a, b)| a.abs_diff_eq(*b, 1e-5)), "rest pose must be untouched");
+        let ua = hm.get(H::LeftUpperArm).unwrap();
+        let blade = sk.bones[ua].parent.unwrap();
+        locals[ua].rotation = locals[ua].rotation * Quat::from_rotation_z(1.4);
+        let posed = sk.evaluate(&locals, None);
+        let mut skin = posed.skin.clone();
+        shoulder_cap(sk, hm, &posed.world, &mut skin);
+        for i in 0..skin.len() {
+            if i != blade {
+                assert!(skin[i].abs_diff_eq(posed.skin[i], 1e-5), "bone {i} changed");
+            }
+        }
+        assert!(!skin[blade].abs_diff_eq(posed.skin[blade], 1e-3), "blade skin should follow the arm");
+        // The shoulder joint (in rest space) stays where the pose puts it.
+        let j_rest = rest.world[ua].w_axis.truncate();
+        let j = posed.world[ua].w_axis.truncate();
+        assert!((skin[blade].transform_point3(j_rest) - j).length() < 1e-4);
+    }
 
     #[test]
     fn twist_split_keeps_joints_in_place() {

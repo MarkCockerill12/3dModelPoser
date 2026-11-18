@@ -5,34 +5,34 @@ use poser_core::glam::{Quat, Vec3};
 use poser_core::humanoid::{Finger, HumanBone as H, Side, finger_bone};
 use poser_core::pose::HumanPose;
 
-fn rx(d: f32) -> Quat {
+pub(crate) fn rx(d: f32) -> Quat {
     Quat::from_rotation_x(d.to_radians())
 }
-fn ry(d: f32) -> Quat {
+pub(crate) fn ry(d: f32) -> Quat {
     Quat::from_rotation_y(d.to_radians())
 }
-fn rz(d: f32) -> Quat {
+pub(crate) fn rz(d: f32) -> Quat {
     Quat::from_rotation_z(d.to_radians())
 }
 fn mirror(q: Quat) -> Quat {
     Quat::from_xyzw(q.x, -q.y, -q.z, q.w)
 }
 /// Left upper arm pointing along `dir`, twisted about itself (degrees, + = external).
-fn arm(dir: Vec3, twist: f32) -> Quat {
+pub(crate) fn arm(dir: Vec3, twist: f32) -> Quat {
     let d = dir.normalize();
     Quat::from_axis_angle(d, twist.to_radians()) * Quat::from_rotation_arc(Vec3::X, d)
 }
 /// Upper leg pointing along `dir`.
-fn leg(dir: Vec3, twist: f32) -> Quat {
+pub(crate) fn leg(dir: Vec3, twist: f32) -> Quat {
     let d = dir.normalize();
     Quat::from_axis_angle(d, twist.to_radians()) * Quat::from_rotation_arc(Vec3::NEG_Y, d)
 }
 /// Elbow flex (left), forward = positive.
-fn elbow(d: f32) -> Quat {
+pub(crate) fn elbow(d: f32) -> Quat {
     ry(-d)
 }
 /// Knee flex (backwards), positive.
-fn knee(d: f32) -> Quat {
+pub(crate) fn knee(d: f32) -> Quat {
     rx(d)
 }
 
@@ -45,11 +45,16 @@ fn bend(u0: Vec3, s0: Vec3, upper: Vec3, lower: Vec3) -> (Quat, f32) {
     let d1 = upper.normalize();
     let f1 = lower.normalize();
     let arc = Quat::from_rotation_arc(u0, d1);
-    let mut s1 = f1 - d1 * f1.dot(d1);
+    // Nearly straight limbs have no meaningful bend side: keep the anatomical hinge (a tiny
+    // sideways difference between the segments would otherwise twist the limb up to 180 deg).
+    let hinge = arc * s0;
+    let perp = f1 - d1 * f1.dot(d1);
+    let k = ((perp.length() - 0.08) / 0.17).clamp(0.0, 1.0);
+    let mut s1 = hinge * (1.0 - k) + perp.normalize_or_zero() * k;
     if s1.length() < 1e-3 {
-        s1 = arc * s0;
+        s1 = hinge;
     }
-    let s1 = s1.normalize();
+    let s1 = (s1 - d1 * s1.dot(d1)).normalize();
     let frame = |u: Vec3, s: Vec3| poser_core::glam::Mat3::from_cols(u, s, u.cross(s));
     let q = Quat::from_mat3(&(frame(d1, s1) * frame(u0, s0).transpose())).normalize();
     (q, d1.dot(f1).clamp(-1.0, 1.0).acos().to_degrees())
@@ -59,30 +64,30 @@ fn flip_x(v: Vec3) -> Vec3 {
     Vec3::new(-v.x, v.y, v.z)
 }
 
-struct PB(HumanPose);
+pub(crate) struct PB(HumanPose);
 
 impl PB {
-    fn new(name: &str, cat: &str) -> Self {
+    pub(crate) fn new(name: &str, cat: &str) -> Self {
         PB(HumanPose { name: name.into(), category: cat.into(), ..Default::default() })
     }
-    fn set(mut self, b: H, q: Quat) -> Self {
+    pub(crate) fn set(mut self, b: H, q: Quat) -> Self {
         self.0.rotations.insert(b, q);
         self
     }
     /// Same rotation on both sides (left given, right mirrored).
-    fn sym(self, left: H, q: Quat) -> Self {
+    pub(crate) fn sym(self, left: H, q: Quat) -> Self {
         self.set(left, q).set(left.mirror(), mirror(q))
     }
     /// Right-side bone from a left-side definition.
-    fn right(self, left: H, q: Quat) -> Self {
+    pub(crate) fn right(self, left: H, q: Quat) -> Self {
         self.set(left.mirror(), mirror(q))
     }
-    fn hips(mut self, off: Vec3, q: Quat) -> Self {
+    pub(crate) fn hips(mut self, off: Vec3, q: Quat) -> Self {
         self.0.hips_offset = Some(off);
         self.0.rotations.insert(H::Hips, q);
         self
     }
-    fn hand(mut self, side: Side, h: &HumanPose) -> Self {
+    pub(crate) fn hand(mut self, side: Side, h: &HumanPose) -> Self {
         let src = if side == Side::Left { h.clone() } else { h.mirrored() };
         for (b, q) in src.rotations {
             if b.is_finger() && b.side() == side {
@@ -92,36 +97,36 @@ impl PB {
         self
     }
     /// Left arm by segment directions (upper arm, forearm); world axes, +X = the figure's left.
-    fn larm(self, upper: Vec3, lower: Vec3) -> Self {
+    pub(crate) fn larm(self, upper: Vec3, lower: Vec3) -> Self {
         let (q, a) = bend(Vec3::X, Vec3::Z, upper, lower);
         self.set(H::LeftUpperArm, q).set(H::LeftLowerArm, elbow(a))
     }
     /// Right arm by segment directions in world axes (-X = the figure's right).
-    fn rarm(self, upper: Vec3, lower: Vec3) -> Self {
+    pub(crate) fn rarm(self, upper: Vec3, lower: Vec3) -> Self {
         let (q, a) = bend(Vec3::X, Vec3::Z, flip_x(upper), flip_x(lower));
         self.right(H::LeftUpperArm, q).right(H::LeftLowerArm, elbow(a))
     }
     /// Both arms, right mirrored from the left.
-    fn arms(self, upper: Vec3, lower: Vec3) -> Self {
+    pub(crate) fn arms(self, upper: Vec3, lower: Vec3) -> Self {
         self.larm(upper, lower).rarm(flip_x(upper), flip_x(lower))
     }
-    fn lleg(self, thigh: Vec3, shin: Vec3) -> Self {
+    pub(crate) fn lleg(self, thigh: Vec3, shin: Vec3) -> Self {
         let (q, a) = bend(Vec3::NEG_Y, Vec3::NEG_Z, thigh, shin);
         self.set(H::LeftUpperLeg, q).set(H::LeftLowerLeg, knee(a))
     }
-    fn rleg(self, thigh: Vec3, shin: Vec3) -> Self {
+    pub(crate) fn rleg(self, thigh: Vec3, shin: Vec3) -> Self {
         let (q, a) = bend(Vec3::NEG_Y, Vec3::NEG_Z, flip_x(thigh), flip_x(shin));
         self.right(H::LeftUpperLeg, q).right(H::LeftLowerLeg, knee(a))
     }
-    fn legs(self, thigh: Vec3, shin: Vec3) -> Self {
+    pub(crate) fn legs(self, thigh: Vec3, shin: Vec3) -> Self {
         self.lleg(thigh, shin).rleg(flip_x(thigh), flip_x(shin))
     }
     /// Mid-air pose: lowest point this many hips-heights above the ground.
-    fn lift(mut self, h: f32) -> Self {
+    pub(crate) fn lift(mut self, h: f32) -> Self {
         self.0.lift = h;
         self
     }
-    fn done(self) -> HumanPose {
+    pub(crate) fn done(self) -> HumanPose {
         self.0
     }
 }
@@ -169,6 +174,14 @@ pub fn hand_presets() -> Vec<HumanPose> {
         hand_shape("Pen grip", [0.45, 0.45, 0.6, 0.85, 0.9], 0.1, 0.8),
         hand_shape("Three", [0.75, 0.0, 0.0, 0.0, 1.0], 0.5, 0.7),
         hand_shape("Karate chop", [0.1, 0.0, 0.0, 0.0, 0.0], 0.0, 0.5),
+        hand_shape("Loose fist", [0.5, 0.65, 0.7, 0.72, 0.75], 0.0, 0.5),
+        hand_shape("Pinch", [0.4, 0.45, 0.6, 0.75, 0.8], 0.1, 0.9),
+        hand_shape("Finger gun", [0.0, 0.0, 1.0, 1.0, 1.0], 0.3, -0.2),
+        hand_shape("Call me", [0.0, 1.0, 1.0, 1.0, 0.0], 0.8, -0.3),
+        hand_shape("I love you", [0.0, 0.0, 1.0, 1.0, 0.0], 0.7, -0.3),
+        hand_shape("Four", [0.85, 0.0, 0.0, 0.0, 0.0], 0.5, 0.8),
+        hand_shape("Holding a cup", [0.35, 0.45, 0.48, 0.5, 0.52], 0.0, 0.6),
+        hand_shape("Beckon", [0.4, 0.55, 1.0, 1.0, 1.0], 0.0, 0.5),
     ]
 }
 
@@ -342,12 +355,59 @@ pub fn body_presets() -> Vec<HumanPose> {
             .hand(Side::Right, &fist)
             .done(),
     ];
+    v.extend(crate::pose_library::more_poses());
     for p in &mut v {
         if p.category.is_empty() {
             p.category = "Pose".into();
         }
     }
     v
+}
+
+/// Extreme arm/shoulder poses for checking skin deformation (debug: POSER_STRESS=1 with
+/// --preset-sheet).
+pub fn stress_poses() -> Vec<HumanPose> {
+    let relaxed = hand_presets()[0].clone();
+    vec![
+        PB::new("Arm up-out, other behind back", "Stress")
+            .set(H::Head, rz(-14.0))
+            .rarm(Vec3::new(-0.55, 0.82, 0.12), Vec3::new(-0.5, 0.85, 0.15))
+            .larm(Vec3::new(0.15, -0.9, -0.4), Vec3::new(-0.75, -0.1, -0.6))
+            .hand(Side::Left, &relaxed)
+            .hand(Side::Right, &relaxed)
+            .done(),
+        PB::new("Arm over head", "Stress").rarm(Vec3::new(0.35, 0.94, 0.05), Vec3::new(0.45, 0.85, 0.1)).done(),
+        PB::new("Arm over head far", "Stress").rarm(Vec3::new(0.6, 0.8, 0.0), Vec3::new(0.7, 0.6, 0.1)).done(),
+        PB::new("Arms straight up", "Stress").arms(Vec3::new(0.08, 1.0, 0.05), Vec3::new(0.08, 1.0, 0.05)).done(),
+        PB::new("Arm forward-up", "Stress").rarm(Vec3::new(-0.15, 0.7, 0.7), Vec3::new(-0.15, 0.7, 0.7)).done(),
+        PB::new("Arm across chest", "Stress").rarm(Vec3::new(0.6, -0.1, 0.8), Vec3::new(0.95, 0.1, -0.1)).done(),
+        PB::new("Arm back", "Stress").rarm(Vec3::new(-0.3, -0.5, -0.8), Vec3::new(-0.3, -0.5, -0.8)).done(),
+        PB::new("Hands behind head", "Stress").arms(Vec3::new(0.85, 0.45, 0.2), Vec3::new(-0.6, 0.45, -0.65)).done(),
+        PB::new("Arm horizontal back", "Stress").rarm(Vec3::new(-0.6, 0.0, -0.8), Vec3::new(-0.6, 0.0, -0.8)).done(),
+        PB::new("Arm horizontal", "Stress").rarm(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)).done(),
+        PB::new("Back bend hard", "Stress")
+            .set(H::Spine, rx(-30.0))
+            .set(H::Chest, rx(-30.0))
+            .set(H::UpperChest, rx(-30.0))
+            .set(H::Neck, rx(-20.0))
+            .set(H::Head, rx(-30.0))
+            .done(),
+        PB::new("Back bend hard, arms forward", "Stress")
+            .set(H::Spine, rx(-30.0))
+            .set(H::Chest, rx(-30.0))
+            .set(H::UpperChest, rx(-30.0))
+            .set(H::Neck, rx(-20.0))
+            .set(H::Head, rx(-30.0))
+            .arms(Vec3::new(0.2, -0.75, 0.6), Vec3::new(0.2, -0.6, 0.75))
+            .done(),
+        PB::new("Lean back, arms forward", "Stress")
+            .set(H::Spine, rx(-20.0))
+            .set(H::Chest, rx(-25.0))
+            .set(H::Head, rx(-30.0))
+            .arms(Vec3::new(0.2, 0.05, 1.0), Vec3::new(0.2, 0.05, 1.0))
+            .done(),
+        PB::new("Lean back, arms low forward", "Stress").set(H::Spine, rx(-20.0)).set(H::Chest, rx(-25.0)).set(H::Head, rx(-30.0)).arms(Vec3::new(0.2, -0.45, 0.87), Vec3::new(0.2, -0.3, 0.93)).done(),
+    ]
 }
 
 #[cfg(test)]

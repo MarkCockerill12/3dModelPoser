@@ -225,9 +225,11 @@ pub fn load(path: &Path) -> Result<Model> {
                     .collect()
             })
             .unwrap_or_default();
+        // Without axis/unit conversion the mesh node's own geometry transform is exact; a
+        // cluster's stored bind can disagree with it (our own posed exports re-imported 8 cm off).
         let geo_to_world = match skin.and_then(|s| s.clusters.first()) {
-            Some(c) => mat(&c.geometry_to_world),
-            None => mat(&n.geometry_to_world),
+            Some(c) if !no_conversion => mat(&c.geometry_to_world),
+            _ => mat(&n.geometry_to_world),
         };
         // Rigid parent bone for unskinned meshes.
         let rigid_bone = if skin.is_none() {

@@ -380,6 +380,7 @@ fn pose_tab(app: &mut PoserApp, ui: &mut egui::Ui, edited: &mut bool) {
     }
     ui.checkbox(&mut app.opts.keep_feet_planted, "Keep feet planted when moving hips");
     ui.checkbox(&mut app.opts.symmetry, "Live symmetry (pose both sides at once)");
+    ui.checkbox(&mut app.opts.shoulder_link, "Shoulder link (collarbone follows the arm)").on_hover_text("Raising an arm lifts and turns the collarbone and shoulder blade, like a real shoulder");
     ui.add_enabled(app.opts.mode == crate::app::PoseMode::Guided, egui::Checkbox::new(&mut app.opts.collisions, "Body collision (limbs can't pass through)"));
     ui.add_enabled(app.opts.mode == crate::app::PoseMode::Guided, egui::Checkbox::new(&mut app.opts.floor, "Floor collision"));
     if ui.checkbox(&mut app.scene.render.joint_stress, "Highlight stressed joints").changed() {
@@ -1001,6 +1002,27 @@ fn camera_tab(app: &mut PoserApp, ui: &mut egui::Ui) {
     if ui.add(Slider::new(&mut roll, -45.0..=45.0).text("dutch angle").suffix("°")).changed() {
         cam.roll = roll.to_radians();
     }
+    ui.label(RichText::new("Camera angle").strong());
+    ui.horizontal_wrapped(|ui| {
+        // Keeps the current heading; only the height of the view changes.
+        let f = cam.forward();
+        let yaw = (-f.x).atan2(-f.z);
+        for (n, pitch, tip) in [
+            ("Eye level", -3.0, "Camera at eye height, looking straight"),
+            ("High angle", -30.0, "Looking down: the figure feels smaller"),
+            ("Low angle", 20.0, "Looking up: the figure feels powerful"),
+            ("Bird's eye", -75.0, "Almost straight down"),
+            ("Worm's eye", 50.0, "From the ground, steeply up"),
+        ] {
+            if ui.small_button(n).on_hover_text(tip).clicked() {
+                cam.set_yaw_pitch(yaw, f32::to_radians(pitch));
+                cam.roll = 0.0;
+            }
+        }
+        if ui.small_button("Dutch tilt").on_hover_text("Tilt the horizon for tension").clicked() {
+            cam.roll = 20f32.to_radians();
+        }
+    });
     ui.separator();
     ui.label(RichText::new("Projection").strong());
     let mode = match cam.projection {
@@ -1268,6 +1290,17 @@ fn render_tab(app: &mut PoserApp, ui: &mut egui::Ui, edited: &mut bool) {
         app.scene.lights.push(l);
         *edited = true;
     }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Setups");
+        for (n, lights, ambient, rim) in poser_core::scene::Light::setups() {
+            if ui.small_button(n).clicked() {
+                app.scene.lights = lights;
+                app.scene.render.ambient = ambient;
+                app.scene.render.rim = rim;
+                *edited = true;
+            }
+        }
+    });
     ui.horizontal_wrapped(|ui| {
         ui.label("Time of day");
         for (n, el, col) in [("Noon", 70.0, [1.0, 0.98, 0.95]), ("Golden hour", 12.0, [1.0, 0.72, 0.45]), ("Overcast", 50.0, [0.85, 0.88, 0.95]), ("Dramatic", 25.0, [1.0, 0.95, 0.9])] {

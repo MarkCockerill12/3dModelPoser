@@ -3,7 +3,7 @@ use poser_core::glam::{Mat4, Vec3, Vec4};
 use poser_core::model::Mesh;
 use poser_core::scene::Scene;
 use poser_core::skeleton::PoseMatrices;
-use poser_core::skinning::{DeformedMesh, deform};
+use poser_core::skinning::{DeformedMesh, deform_cor};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -19,6 +19,11 @@ pub struct FigureCache {
     pub deform_dirty: bool,
     pub center: Vec3,
     pub radius: f32,
+    /// Per-mesh skinning centres of rotation, computed once per model (keyed by its address).
+    pub cor_model: usize,
+    pub cor: Vec<Vec<Vec3>>,
+    /// Per-mesh delta-mush connectivity (None = plain skinning).
+    pub mush: Vec<Option<poser_core::mush::MushData>>,
 }
 
 #[derive(Default)]
@@ -82,10 +87,16 @@ impl DeformCache {
                 c.pose = f.evaluate();
                 // Skin with limb twist spread onto twist helper bones (joints keep their place).
                 let pairs = poser_core::skinning::twist_split_pairs(&f.model.skeleton, &f.model.humanoid);
-                if !pairs.is_empty() {
+                let split_world = if !pairs.is_empty() {
                     let split = poser_core::skinning::apply_twist_split(&f.model.skeleton, &pairs, &f.pose.locals);
-                    c.pose.skin = f.model.skeleton.evaluate(&split, f.shapes_opt()).skin;
-                }
+                    let ev = f.model.skeleton.evaluate(&split, f.shapes_opt());
+                    c.pose.skin = ev.skin;
+                    ev.world
+                } else {
+                    c.pose.world.clone()
+                };
+                // Shoulder cap follows part of the arm's swing (skin only).
+                poser_core::skinning::shoulder_cap(&f.model.skeleton, &f.model.humanoid, &split_world, &mut c.pose.skin);
             }
             evals.push(Some(c.pose.clone()));
         }
@@ -98,10 +109,27 @@ impl DeformCache {
                 c.revision = f.revision;
                 c.meshes.resize_with(f.model.meshes.len(), DeformedMesh::default);
                 let root = f.model.skeleton.root_transform;
+                let key = std::sync::Arc::as_ptr(&f.model) as usize;
+                if c.cor_model != key || c.cor.len() != f.model.meshes.len() {
+                    c.cor_model = key;
+                    c.cor = f.model.meshes.iter().map(|m| if m.linear_blend { vec![] } else { poser_core::cor::compute(m) }).collect();
+                    c.mush = f.model.meshes.iter().map(|m| m.is_skinned().then(|| poser_core::mush::MushData::new(&m.positions, &m.indices, &m.weights))).collect();
+                }
                 for (mi, mesh) in f.model.meshes.iter().enumerate() {
                     let w = f.mesh_morph_weights(mi);
                     let rigid = rigid_matrix(mesh, &c.pose, root);
-                    deform(mesh, &w, &c.pose.skin, rigid, &mut c.meshes[mi]);
+                    deform_cor(mesh, &w, &c.pose.skin, rigid, &c.cor[mi], &mut c.meshes[mi]);
+                    if let Some(md) = c.mush[mi].as_ref().filter(|_| poser_core::skinning::DELTA_MUSH.load(std::sync::atomic::Ordering::Relaxed)) {
+                        if w.iter().any(|x| x.abs() > 1e-5) {
+                            let mut rp = mesh.positions.clone();
+                            let mut rn = mesh.normals.clone();
+                            rn.resize(rp.len(), Vec3::Y);
+                            poser_core::skinning::apply_morphs(mesh, &w, &mut rp, &mut rn);
+                            md.apply(&rp, &rn, true, &mut c.meshes[mi]);
+                        } else {
+                            md.apply(&mesh.positions, &mesh.normals, false, &mut c.meshes[mi]);
+                        }
+                    }
                 }
                 // Bounds in world space.
                 let mut lo = Vec3::splat(f32::MAX);

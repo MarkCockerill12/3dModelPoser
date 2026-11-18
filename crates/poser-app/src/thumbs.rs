@@ -11,9 +11,14 @@ use std::sync::Arc;
 
 pub const THUMB: (u32, u32) = (120, 150);
 
+/// Thumbnails rendered per UI frame (the rest follow on the next frames).
+const PER_FRAME: usize = 10;
+
 #[derive(Default)]
 pub struct Thumbs {
     pub map: HashMap<String, egui::TextureHandle>,
+    /// Offscreen scene + deformation cache, built once and reused for every thumbnail.
+    work: Option<(Scene, Arc<poser_core::model::Model>, DeformCache)>,
 }
 
 impl PoserApp {
@@ -40,8 +45,12 @@ impl PoserApp {
             }
         }
         if todo.is_empty() || self.renderer.is_none() {
+            self.thumbs.work = None;
             return;
         }
+        let more = todo.len() > PER_FRAME;
+        todo.truncate(PER_FRAME);
+        let (mut tmp, model, mut cache) = self.thumbs.work.take().unwrap_or_else(|| {
         let mut tmp = Scene::default();
         tmp.render = self.scene.render.clone();
         tmp.render.show_grid = false;
@@ -52,12 +61,13 @@ impl PoserApp {
         tmp.render.background_bottom = poser_core::glam::Vec4::new(0.22, 0.22, 0.24, 1.0);
         let model = Arc::new(makehuman::build(&HumanParams::default()));
         tmp.add_model(model.clone());
+        (tmp, model, DeformCache::default())
+        });
         for (key, pose, hand) in todo {
             let fig = &mut tmp.figures[0];
             fig.pose = poser_core::pose::Pose::rest(&model.skeleton);
             apply_human_pose(&model.skeleton, &model.humanoid, &pose, &mut fig.pose.locals, None, true);
             fig.touch();
-            let mut cache = DeformCache::default();
             cache.update(&tmp, None, None);
             let (c, r) = cache.scene_bounds(&tmp);
             let mut cam = poser_core::camera::Camera::default();
@@ -89,6 +99,10 @@ impl PoserApp {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
                 self.thumbs.map.insert(key.clone(), ctx.load_texture(key, img, egui::TextureOptions::LINEAR));
             }
+        }
+        self.thumbs.work = Some((tmp, model, cache));
+        if more {
+            ctx.request_repaint();
         }
         // The viewport's GPU buffers were evicted: re-upload everything next frame.
         for f in &mut self.scene.figures {
